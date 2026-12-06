@@ -1,0 +1,8 @@
+{
+  "id": "usage-hub",
+  "name": "Usage Hub",
+  "requirements": {
+    "paseo": ">=0.18.0"
+  },
+  "media": []
+}
