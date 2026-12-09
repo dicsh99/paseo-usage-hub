@@ -1,18 +1,15 @@
-import { execFile } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import { PROVIDER_META, type ProviderCard, type QuotaBar, type StatTile } from "../shared/usage";
-import { fetchWithTimeout, formatUsd, toneForPercent, type UsageEventRow } from "./types";
+import { formatCompactNumber, formatUsd, toneForPercent, type UsageEventRow } from "./types";
 
-const execFileAsync = promisify(execFile);
-
-const CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
-const CACHE_TTL_MS = 30 * 60 * 1000;
+const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const CACHE_TTL_MS = 30 * 1000;
 const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
 
-interface ClaudeUsageResponse {
+interface ClaudeStatuslineUsage {
   five_hour?: { utilization?: number | null; resets_at?: string | null } | null;
   seven_day?: { utilization?: number | null; resets_at?: string | null } | null;
   limits?: Array<{
@@ -26,37 +23,14 @@ interface ClaudeUsageResponse {
   } | null;
 }
 
-let cachedCard: { fetchedAtMs: number; card: ProviderCard } | null = null;
-let backoffUntilMs = 0;
+let cachedCard: { fetchedAtMs: number; card: ProviderCard | null } | null = null;
 const fileCache = new Map<string, { mtimeMs: number; size: number; rows: UsageEventRow[] }>();
 
-function parseExpiryMs(raw: unknown): number | null {
-  if (typeof raw === "number" && Number.isFinite(raw)) {
-    return raw < 1e11 ? raw * 1000 : raw;
-  }
-  if (typeof raw === "string") {
-    const ms = Date.parse(raw);
-    if (!Number.isNaN(ms)) return ms;
-  }
-  return null;
-}
-
-function extractValidClaudeToken(rawJson: string): string | null {
-  try {
-    const parsed = JSON.parse(rawJson) as {
-      claudeAiOauth?: { accessToken?: string; expiresAt?: number | string };
-    };
-    const oauth = parsed.claudeAiOauth;
-    if (!oauth?.accessToken?.trim()) return null;
-    const expiresAtMs = parseExpiryMs(oauth.expiresAt);
-    if (expiresAtMs !== null && expiresAtMs <= Date.now()) return null;
-    return oauth.accessToken.trim();
-  } catch {
-    return null;
-  }
-}
-
-function readStatuslineFile(): ClaudeUsageResponse | null {
+/**
+ * Optional passive local file written by Claude Code's native statusline hook.
+ * Pure local read only — never reads Keychain/.credentials.json and never calls Anthropic APIs.
+ */
+function readStatuslineFile(): ClaudeStatuslineUsage | null {
   const candidates = [
     process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, "paseo-rate-limits.json") : null,
     join(homedir(), ".claude", "paseo-rate-limits.json"),
@@ -67,7 +41,7 @@ function readStatuslineFile(): ClaudeUsageResponse | null {
     try {
       const stat = statSync(path);
       if (Date.now() - stat.mtimeMs > 12 * 60 * 60 * 1000) continue;
-      return JSON.parse(readFileSync(path, "utf8")) as ClaudeUsageResponse;
+      return JSON.parse(readFileSync(path, "utf8")) as ClaudeStatuslineUsage;
     } catch {
       continue;
     }
@@ -75,43 +49,14 @@ function readStatuslineFile(): ClaudeUsageResponse | null {
   return null;
 }
 
-async function readClaudeOAuthToken(): Promise<string | null> {
-  if (process.platform === "darwin") {
-    try {
-      const { stdout } = await execFileAsync(
-        "/usr/bin/security",
-        ["find-generic-password", "-s", "Claude Code-credentials", "-w"],
-        { timeout: 3000 },
-      );
-      const token = extractValidClaudeToken(stdout.trim());
-      if (token) return token;
-    } catch {
-      // Fall through to JSON files
-    }
-  }
-
-  const candidates = [
-    process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, ".credentials.json") : null,
-    join(homedir(), ".claude", ".credentials.json"),
-    join(homedir(), ".config", "claude", ".credentials.json"),
-  ].filter((p): p is string => p !== null);
-
-  for (const path of candidates) {
-    if (!existsSync(path)) continue;
-    try {
-      const token = extractValidClaudeToken(readFileSync(path, "utf8"));
-      if (token) return token;
-    } catch {
-      continue;
-    }
-  }
-
-  return null;
-}
-
-function buildClaudeCard(data: ClaudeUsageResponse, nowIso: string): ProviderCard {
+function buildStatuslineBars(data: ClaudeStatuslineUsage): {
+  bars: QuotaBar[];
+  extraStats: StatTile[];
+  sessionPct: number | null;
+  weeklyPct: number | null;
+} {
   const bars: QuotaBar[] = [];
-  const stats: StatTile[] = [];
+  const extraStats: StatTile[] = [];
 
   const sessionPct =
     typeof data.five_hour?.utilization === "number" ? data.five_hour.utilization : null;
@@ -164,125 +109,131 @@ function buildClaudeCard(data: ClaudeUsageResponse, nowIso: string): ProviderCar
 
   const extraMinor = data.spend?.used?.amount_minor;
   if (typeof extraMinor === "number" && Number.isFinite(extraMinor) && extraMinor > 0) {
-    stats.push({
+    extraStats.push({
       label: "Extra usage",
       value: formatUsd(extraMinor / 100),
       subtext: "overage spend",
     });
   }
 
-  return {
-    id: "claude",
-    name: PROVIDER_META.claude.label,
-    accentColor: PROVIDER_META.claude.color,
-    planLabel: "OAuth",
-    status: "ok",
-    error: null,
-    heroValue: sessionPct !== null ? `${Math.round(sessionPct)}%` : weeklyPct !== null ? `${Math.round(weeklyPct)}%` : "0%",
-    heroSubtext: sessionPct !== null ? "session window used" : "weekly window used",
-    bars,
-    stats,
-    updatedAt: nowIso,
-  };
+  return { bars, extraStats, sessionPct, weeklyPct };
+}
+
+function hasAnyClaudeProjectsDir(): boolean {
+  const roots = [
+    process.env.CLAUDE_CONFIG_DIR?.trim(),
+    join(homedir(), ".claude"),
+    join(homedir(), ".config", "claude"),
+  ].filter((p): p is string => Boolean(p));
+
+  return roots.some((root) => existsSync(join(root, "projects")));
 }
 
 export async function fetchClaudeCard(force = false): Promise<ProviderCard | null> {
-  const nowIso = new Date().toISOString();
-
-  // Local statusline file is always fresh and never hits Anthropic rate limits
-  const statusline = readStatuslineFile();
-  if (statusline) {
-    const card = buildClaudeCard(statusline, nowIso);
-    cachedCard = { fetchedAtMs: Date.now(), card };
-    return card;
-  }
-
-  // Respect 429 backoff even on manual refresh
-  if (Date.now() < backoffUntilMs) {
-    return cachedCard ? cachedCard.card : null;
-  }
-
   if (!force && cachedCard && Date.now() - cachedCard.fetchedAtMs < CACHE_TTL_MS) {
     return cachedCard.card;
   }
 
-  const token = await readClaudeOAuthToken();
-  if (!token) return null;
+  const now = new Date();
+  const nowMs = now.getTime();
+  const nowIso = now.toISOString();
+  const startOfDayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const fiveHoursAgoMs = nowMs - FIVE_HOURS_MS;
+  const sevenDaysAgoMs = nowMs - SEVEN_DAYS_MS;
 
-  try {
-    const response = await fetchWithTimeout(
-      CLAUDE_USAGE_URL,
-      {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/json",
-          "anthropic-beta": "oauth-2025-04-20",
-        },
-      },
-      10_000,
-    );
+  const statusline = readStatuslineFile();
+  const rows = scanClaudeHistory(Math.min(startOfDayMs, sevenDaysAgoMs));
 
-    if (response.status === 429) {
-      const retryAfterSec = Number(response.headers.get("retry-after"));
-      const waitMs =
-        Number.isFinite(retryAfterSec) && retryAfterSec > 0 && retryAfterSec <= 21_600
-          ? retryAfterSec * 1000
-          : 15 * 60 * 1000;
-      backoffUntilMs = Date.now() + waitMs;
-      if (cachedCard) return cachedCard.card;
-      return {
-        id: "claude",
-        name: PROVIDER_META.claude.label,
-        accentColor: PROVIDER_META.claude.color,
-        planLabel: null,
-        status: "error",
-        error: `Rate limited by Anthropic (HTTP 429). Retrying in ${Math.ceil(waitMs / 60_000)}m.`,
-        heroValue: null,
-        heroSubtext: null,
-        bars: [],
-        stats: [],
-        updatedAt: nowIso,
-      };
-    }
-
-    if (!response.ok) {
-      if (cachedCard) return cachedCard.card;
-      return {
-        id: "claude",
-        name: PROVIDER_META.claude.label,
-        accentColor: PROVIDER_META.claude.color,
-        planLabel: null,
-        status: "error",
-        error: `Anthropic usage returned HTTP ${response.status}. Run \`claude\` to refresh login.`,
-        heroValue: null,
-        heroSubtext: null,
-        bars: [],
-        stats: [],
-        updatedAt: nowIso,
-      };
-    }
-
-    const data = (await response.json()) as ClaudeUsageResponse;
-    const card = buildClaudeCard(data, nowIso);
-    cachedCard = { fetchedAtMs: Date.now(), card };
-    return card;
-  } catch (error) {
-    if (cachedCard) return cachedCard.card;
-    return {
-      id: "claude",
-      name: PROVIDER_META.claude.label,
-      accentColor: PROVIDER_META.claude.color,
-      planLabel: null,
-      status: "error",
-      error: error instanceof Error ? error.message : String(error),
-      heroValue: null,
-      heroSubtext: null,
-      bars: [],
-      stats: [],
-      updatedAt: nowIso,
-    };
+  if (!statusline && rows.length === 0 && !hasAnyClaudeProjectsDir()) {
+    cachedCard = { fetchedAtMs: nowMs, card: null };
+    return null;
   }
+
+  let req5h = 0;
+  let tok5h = 0;
+  let reqToday = 0;
+  let tokToday = 0;
+  let req7d = 0;
+  let tok7d = 0;
+  let cost7d = 0;
+  let hasCost7d = false;
+
+  for (const row of rows) {
+    const total = row.inputTokens + row.outputTokens + row.cachedTokens;
+    if (row.timestampMs >= fiveHoursAgoMs) {
+      req5h += 1;
+      tok5h += total;
+    }
+    if (row.timestampMs >= startOfDayMs) {
+      reqToday += 1;
+      tokToday += total;
+    }
+    if (row.timestampMs >= sevenDaysAgoMs) {
+      req7d += 1;
+      tok7d += total;
+      if (row.costUsd !== null && Number.isFinite(row.costUsd)) {
+        cost7d += row.costUsd;
+        hasCost7d = true;
+      }
+    }
+  }
+
+  const stats: StatTile[] = [
+    {
+      label: "Last 5h",
+      value: `${formatCompactNumber(req5h)} reqs`,
+      subtext: `${formatCompactNumber(tok5h)} tokens`,
+    },
+    {
+      label: "Today",
+      value: `${formatCompactNumber(reqToday)} reqs`,
+      subtext: `${formatCompactNumber(tokToday)} tokens`,
+    },
+    {
+      label: "Last 7d",
+      value: `${formatCompactNumber(req7d)} reqs`,
+      subtext: hasCost7d
+        ? `${formatCompactNumber(tok7d)} tokens · ${formatUsd(cost7d)}`
+        : `${formatCompactNumber(tok7d)} tokens`,
+    },
+  ];
+
+  let bars: QuotaBar[] = [];
+  let heroValue = formatCompactNumber(tokToday);
+  let heroSubtext = `tokens today · ${reqToday} reqs`;
+  let planLabel = "Local Logs";
+
+  if (statusline) {
+    const parsed = buildStatuslineBars(statusline);
+    bars = parsed.bars;
+    stats.push(...parsed.extraStats);
+    if (parsed.sessionPct !== null) {
+      heroValue = `${Math.round(parsed.sessionPct)}%`;
+      heroSubtext = "session window used";
+      planLabel = "Local Statusline";
+    } else if (parsed.weeklyPct !== null) {
+      heroValue = `${Math.round(parsed.weeklyPct)}%`;
+      heroSubtext = "weekly window used";
+      planLabel = "Local Statusline";
+    }
+  }
+
+  const card: ProviderCard = {
+    id: "claude",
+    name: PROVIDER_META.claude.label,
+    accentColor: PROVIDER_META.claude.color,
+    planLabel,
+    status: "ok",
+    error: null,
+    heroValue,
+    heroSubtext,
+    bars,
+    stats,
+    updatedAt: nowIso,
+  };
+
+  cachedCard = { fetchedAtMs: nowMs, card };
+  return card;
 }
 
 function collectJsonlFiles(dir: string, out: string[]): void {
